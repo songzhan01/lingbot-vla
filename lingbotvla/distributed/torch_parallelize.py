@@ -206,6 +206,38 @@ def build_parallelize_model(
 
             if basic_modules:
                 model.apply(apply_fsdp_to_decoder_blocks)
+
+                # Shard Qwen2.5-VL modules with bf16 mp_policy.
+                # _no_split_modules only lists expert class names ("Qwen2DecoderLayer"),
+                # so apply_fsdp_to_decoder_blocks misses all Qwen2.5-VL modules.
+                # Without explicit sharding they fall into the root FSDP unit,
+                # producing a single ~360ms unhideable HEAD AllGather.
+                #
+                # Qwen2.5-VL uses .model.layers; PaliGemma used .language_model.model.layers.
+                qwenvl_w_expert = model.model.qwenvl_with_expert
+                qwenvl = qwenvl_w_expert.qwenvl
+                try:
+                    llm_layers = qwenvl.model.layers
+                except AttributeError:
+                    llm_layers = qwenvl.language_model.model.layers
+                logger.info_rank0(
+                    f"Sharding {len(llm_layers)} VL decoder layers"
+                )
+                for layer in llm_layers:
+                    fully_shard(layer, **mp_fsdp_kwargs)
+                for block in qwenvl.visual.blocks:
+                    fully_shard(block, **mp_fsdp_kwargs)
+                try:
+                    embed_mod = qwenvl.model.embed_tokens
+                except AttributeError:
+                    embed_mod = qwenvl.language_model.model.embed_tokens
+                fully_shard(embed_mod, **mp_fsdp_kwargs)
+                for attr in ("patch_embed", "merger"):
+                    fully_shard(getattr(qwenvl.visual, attr), **mp_fsdp_kwargs)
+                for attr in ("expert_visual", "expert_visual_mlp"):
+                    mod = getattr(qwenvl_w_expert, attr, None)
+                    if mod is not None:
+                        fully_shard(mod, **mp_fsdp_kwargs)
             elif fsdp_llm_blocks:
                 layers = model.model.qwenvl_with_expert.qwenvl.language_model.model.layers
                 expert_layers = model.model.qwenvl_with_expert.qwen_expert.model.layers

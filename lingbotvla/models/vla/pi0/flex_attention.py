@@ -129,6 +129,13 @@ def flex_attention_forward(
     )
 
     #  mask is applied inside the kernel, ideally more efficiently than score_mod.
+    # SM 120 (Blackwell) has 99 KB/SM shared memory; the default FlexConfig for
+    # (fp32, head_dim=256) uses num_stages=2 which needs ~160 KB — exceeding the
+    # limit. Forcing num_stages=1 halves shmem to ~80 KB. Only needed when both
+    # conditions hold: SM 12.0 AND fp32 compute (bf16 shmem is already small enough).
+    _kernel_options = None
+    if torch.cuda.get_device_capability() == (12, 0) and query_states.dtype == torch.float32:
+        _kernel_options = {"num_stages": 1}
     attn_output, attention_weights = flex_attention(
         query_states,
         key_states,
@@ -137,6 +144,7 @@ def flex_attention_forward(
         enable_gqa=True,  # because we shaped query/key states for GQA
         scale=head_dim**-0.5 if scaling is None else scaling,
         return_lse=True,
+        **({"kernel_options": _kernel_options} if _kernel_options else {}),
     )
     attn_output = attn_output[:, :, :seq_len, :].to(dtype=original_dtype)
     attn_output = attn_output.transpose(1, 2).contiguous()  # [B, Q_LEN, H, head_dim]
