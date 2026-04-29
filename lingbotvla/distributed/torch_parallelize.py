@@ -135,7 +135,7 @@ def build_parallelize_model(
         fsdp_no_shard_states_fqn = None
 
     if parallel_state.fsdp_enabled:
-        logger.info_rank0(f"Apply data parallel to the model: {parallel_state.dp_mode}.")
+        logger.info_rank0(f"Apply data parallel to the model: {parallel_state.dp_mode}, reshard_after_forward={enable_full_shard}.")
         if parallel_state.dp_mode == "fsdp2":
             fsdp_kwargs = {
                 "mesh": parallel_state.fsdp_mesh,
@@ -225,6 +225,10 @@ def build_parallelize_model(
                 )
                 for layer in llm_layers:
                     fully_shard(layer, **mp_fsdp_kwargs)
+                    # Dual-call architecture causes 2 backward passes per decoder layer;
+                    # when reshard_after_forward=False, keep params unsharded between
+                    # backward passes to avoid redundant AllGather in the 2nd backward.
+                    layer.set_reshard_after_backward(enable_full_shard)
                 for block in qwenvl.visual.blocks:
                     fully_shard(block, **mp_fsdp_kwargs)
                 try:
@@ -238,6 +242,8 @@ def build_parallelize_model(
                     mod = getattr(qwenvl_w_expert, attr, None)
                     if mod is not None:
                         fully_shard(mod, **mp_fsdp_kwargs)
+                for layer in qwenvl_w_expert.qwen_expert.model.layers:
+                    layer.set_reshard_after_backward(enable_full_shard)
             elif fsdp_llm_blocks:
                 layers = model.model.qwenvl_with_expert.qwenvl.language_model.model.layers
                 expert_layers = model.model.qwenvl_with_expert.qwen_expert.model.layers
@@ -247,9 +253,11 @@ def build_parallelize_model(
                 for i, layer in enumerate(layers):
                     logger.debug(f"Sharding layer {i} ({layer.__class__.__name__})")
                     fully_shard(layer, **fsdp_kwargs)
+                    layer.set_reshard_after_backward(enable_full_shard)
                 for i, layer in enumerate(expert_layers):
                     logger.debug(f"Sharding layer {i} ({layer.__class__.__name__})")
                     fully_shard(layer, **fsdp_kwargs)
+                    layer.set_reshard_after_backward(enable_full_shard)
 
             fully_shard(model, **mp_fsdp_kwargs)
 
